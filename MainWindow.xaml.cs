@@ -15,7 +15,9 @@ namespace DynamicIsland;
 public partial class MainWindow : Window
 {
     private const double ExpandedW = 424, ExpandedR = 30, ExpandedTop = 6;
-    private double ExpandedH => _settings.ShowAiUsage ? 208 : 160;
+    private double ExpandedH => !_settings.ShowAiUsage ? 160
+                              : _ai.Current.Families is { Count: > 0 } ? 276
+                              : 208;
     private (double w, double h, double r, double top) _fromDims = (130, 34, 17, 6), _toDims = (130, 34, 17, 6);
     private bool _modeInitialized;
     private readonly SpringAnimator _modeSpring = new(1) { Stiffness = 260, Damping = 30, Mass = 1 };
@@ -29,7 +31,8 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _progressTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private readonly DispatcherTimer _collapseDelay = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private readonly DispatcherTimer _topmostTimer = new() { Interval = TimeSpan.FromSeconds(2) };
-    private readonly DispatcherTimer _aiTimer = new() { Interval = TimeSpan.FromMinutes(5) };
+    private readonly DispatcherTimer _aiTimer = new() { Interval = TimeSpan.FromSeconds(45) };
+    private DateTime _lastAiRefresh = DateTime.MinValue;
 
     private IntPtr _hwnd;
     private IslandMode _mode = IslandMode.Classic;
@@ -44,7 +47,7 @@ public partial class MainWindow : Window
         _settings = settings;
         InitializeComponent();
         Width = 460;
-        Height = 230;
+        Height = 290;
         Loaded += OnLoaded;
         SourceInitialized += OnSourceInitialized;
 
@@ -127,7 +130,15 @@ public partial class MainWindow : Window
         _expanded = expanded;
         _spring.SetTarget(expanded ? 1 : 0);
         ExpandedView.IsHitTestVisible = expanded;
-        if (expanded) { UpdateProgress(); }
+        if (expanded)
+        {
+            UpdateProgress();
+            if (_settings.ShowAiUsage && (DateTime.UtcNow - _lastAiRefresh).TotalSeconds >= 15)
+            {
+                _lastAiRefresh = DateTime.UtcNow;
+                _ = _ai.RefreshAsync(_settings);
+            }
+        }
         UpdateProgressTimer();
         StartAnimating();
     }
@@ -304,15 +315,29 @@ public partial class MainWindow : Window
     // ---------- Cuota de IA ----------
     private void OnAiChanged()
     {
+        _lastAiRefresh = DateTime.UtcNow;
         bool show = _settings.ShowAiUsage;
         AiRow.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         CollapsedAiBadge.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         WideAiBadge.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        if (!show) return;
+        if (!show)
+        {
+            ApplyPill(_spring.Value);
+            return;
+        }
 
         var q = _ai.Current;
         AiProviderText.Text = q.ProviderName;
-        AiStatusText.Text = string.IsNullOrEmpty(q.ResetText) ? q.StatusText : q.ResetText;
+        bool multiFamily = q.Families is { Count: > 0 };
+
+        if (multiFamily)
+        {
+            AiStatusText.Text = string.IsNullOrEmpty(q.ResetText) ? q.StatusText : $"{q.StatusText} · {q.ResetText}";
+        }
+        else
+        {
+            AiStatusText.Text = string.IsNullOrEmpty(q.ResetText) ? q.StatusText : q.ResetText;
+        }
 
         string badge;
         string detail;
@@ -321,9 +346,11 @@ public partial class MainWindow : Window
             string remStr = AiUsageService.FormatTokens(q.RemainingTokens.Value);
             string limStr = AiUsageService.FormatTokens(q.LimitTokens.Value);
             badge = q.RemainingPercent.HasValue ? $"\u2726 {q.RemainingPercent.Value:0}%" : $"\u2726 {remStr}";
-            detail = q.LimitTokens == 100 && q.RemainingPercent.HasValue
-                ? $"{q.RemainingPercent.Value:0}%"
-                : $"{remStr} / {limStr}";
+            detail = multiFamily && q.RemainingPercent.HasValue
+                ? $"5h {q.RemainingPercent.Value:0}%"
+                : (q.LimitTokens == 100 && q.RemainingPercent.HasValue
+                    ? $"{q.RemainingPercent.Value:0}%"
+                    : $"{remStr} / {limStr}");
         }
         else if (q.RemainingPercent.HasValue)
         {
@@ -341,34 +368,125 @@ public partial class MainWindow : Window
         AiRemainingText.Text = detail;
 
         double pct = q.RemainingPercent ?? 0;
-        UpdateAiProgressBar();
 
-        if (q.HasData && pct < 15)
+        if (multiFamily)
         {
-            var red = new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44));
-            AiProgressFill.Background = red;
-            CollapsedAiBadge.Foreground = red;
-            WideAiBadge.Foreground = red;
-        }
-        else if (q.HasData && pct < 35)
-        {
-            var amber = new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24));
-            AiProgressFill.Background = amber;
-            CollapsedAiBadge.Foreground = amber;
-            WideAiBadge.Foreground = amber;
+            AiProgressTrack.Visibility = Visibility.Collapsed;
+            AiFamiliesPanel.Visibility = Visibility.Visible;
+            RenderAiFamilies(q.Families!);
         }
         else
         {
-            AiProgressFill.SetResourceReference(System.Windows.Controls.Border.BackgroundProperty, "IslandAccent");
-            CollapsedAiBadge.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "IslandAccent");
-            WideAiBadge.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "IslandAccent");
+            AiProgressTrack.Visibility = Visibility.Visible;
+            AiFamiliesPanel.Visibility = Visibility.Collapsed;
+            UpdateAiProgressBar();
         }
+
+        ApplyColorForPercent(AiProgressFill, pct, q.HasData);
+        ApplyColorForPercent(CollapsedAiBadge, pct, q.HasData);
+        ApplyColorForPercent(WideAiBadge, pct, q.HasData);
+        ApplyPill(_spring.Value);
+    }
+
+    private void RenderAiFamilies(IReadOnlyList<AiFamilyQuota> families)
+    {
+        AiFamiliesPanel.Children.Clear();
+        foreach (var fam in families)
+        {
+            var row = new System.Windows.Controls.Grid { Margin = new Thickness(0, 4, 0, 2) };
+            row.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(52) });
+            row.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var nameTb = new System.Windows.Controls.TextBlock
+            {
+                Text = fam.FamilyName,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            nameTb.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "IslandPrimary");
+            System.Windows.Controls.Grid.SetColumn(nameTb, 0);
+            row.Children.Add(nameTb);
+
+            var col5h = BuildWindowBar("5h", fam.Remaining5hPercent, fam.Used5hTokens, new Thickness(2, 0, 8, 0));
+            System.Windows.Controls.Grid.SetColumn(col5h, 1);
+            row.Children.Add(col5h);
+
+            var col7d = BuildWindowBar("Sem", fam.Remaining7dPercent, fam.Used7dTokens, new Thickness(8, 0, 0, 0));
+            System.Windows.Controls.Grid.SetColumn(col7d, 2);
+            row.Children.Add(col7d);
+
+            AiFamiliesPanel.Children.Add(row);
+        }
+    }
+
+    private UIElement BuildWindowBar(string label, double remPct, long usedTokens, Thickness margin)
+    {
+        var stack = new System.Windows.Controls.StackPanel { Margin = margin, VerticalAlignment = VerticalAlignment.Center };
+
+        var header = new System.Windows.Controls.Grid();
+        var lbl = new System.Windows.Controls.TextBlock { Text = label, FontSize = 10 };
+        lbl.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "IslandSecondary");
+
+        string rightTxt = usedTokens > 0
+            ? $"{remPct:0}% · {AiUsageService.FormatTokens(usedTokens)}"
+            : $"{remPct:0}%";
+        var val = new System.Windows.Controls.TextBlock
+        {
+            Text = rightTxt,
+            FontSize = 10,
+            FontWeight = FontWeights.SemiBold,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+        val.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "IslandPrimary");
+
+        header.Children.Add(lbl);
+        header.Children.Add(val);
+        stack.Children.Add(header);
+
+        var track = new System.Windows.Controls.Grid { Height = 3.5, Margin = new Thickness(0, 2, 0, 0) };
+        var bg = new System.Windows.Controls.Border { CornerRadius = new CornerRadius(1.75) };
+        bg.SetResourceReference(System.Windows.Controls.Border.BackgroundProperty, "IslandTrack");
+
+        var fill = new System.Windows.Controls.Border
+        {
+            CornerRadius = new CornerRadius(1.75),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Width = 136 * Math.Clamp(remPct / 100.0, 0, 1)
+        };
+        ApplyColorForPercent(fill, remPct, true);
+
+        track.SizeChanged += (_, _) =>
+        {
+            if (track.ActualWidth > 0)
+                fill.Width = track.ActualWidth * Math.Clamp(remPct / 100.0, 0, 1);
+        };
+
+        track.Children.Add(bg);
+        track.Children.Add(fill);
+        stack.Children.Add(track);
+        return stack;
+    }
+
+    private static void ApplyColorForPercent(DependencyObject el, double pct, bool hasData)
+    {
+        var prop = el is System.Windows.Controls.Border
+            ? System.Windows.Controls.Border.BackgroundProperty
+            : System.Windows.Controls.TextBlock.ForegroundProperty;
+
+        if (hasData && pct < 15)
+            el.SetValue(prop, new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44)));
+        else if (hasData && pct < 35)
+            el.SetValue(prop, new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24)));
+        else if (el is FrameworkElement fe)
+            fe.SetResourceReference(prop, "IslandAccent");
     }
 
     private void UpdateAiProgressBar()
     {
         var q = _ai.Current;
-        if (!_settings.ShowAiUsage || !q.HasData)
+        if (!_settings.ShowAiUsage || !q.HasData || q.Families is { Count: > 0 })
         {
             AiProgressFill.Width = 0;
             return;

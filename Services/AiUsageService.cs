@@ -3,8 +3,18 @@ using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace DynamicIsland.Services;
+
+public sealed record AiFamilyQuota(
+    string FamilyName,
+    long Used5hTokens,
+    long Limit5hTokens,
+    double Remaining5hPercent,
+    long Used7dTokens,
+    long Limit7dTokens,
+    double Remaining7dPercent);
 
 public sealed record AiQuotaInfo(
     string ProviderName,
@@ -14,7 +24,8 @@ public sealed record AiQuotaInfo(
     string? ResetText,
     string StatusText,
     bool HasData,
-    bool IsError = false);
+    bool IsError = false,
+    IReadOnlyList<AiFamilyQuota>? Families = null);
 
 /// <summary>
 /// Consulta la cuota o tokens restantes del servicio de IA elegido
@@ -23,6 +34,12 @@ public sealed record AiQuotaInfo(
 public sealed class AiUsageService
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
+    private static readonly Regex ModelChangeRegex = new(@"Model Selection`\s+from\s+[^`]+\s+to\s+([^\.\r\n<]+)", RegexOptions.Compiled);
+
+    private readonly record struct TranscriptTurn(DateTimeOffset When, string Family, long Tokens);
+    private sealed record CachedTranscript(DateTime LastWriteUtc, long Length, List<TranscriptTurn> Turns);
+    private static readonly Dictionary<string, CachedTranscript> TranscriptCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object CacheLock = new();
 
     public AiQuotaInfo Current { get; private set; } = new("IA", null, null, null, null, "Sin consultar", false);
     public event Action? Changed;
@@ -40,7 +57,7 @@ public sealed class AiUsageService
         {
             AiProvider.Claude => await FetchClaudeAsync(settings),
             AiProvider.Codex => await FetchCodexAsync(settings),
-            AiProvider.Antigravity => FetchAntigravity(settings),
+            AiProvider.Antigravity => await FetchAntigravityAsync(settings),
             AiProvider.Custom => await FetchCustomAsync(settings),
             _ => new("IA", null, null, null, null, "No soportado", false, true)
         };
@@ -246,18 +263,201 @@ public sealed class AiUsageService
         return false;
     }
 
-    // ---------------- Antigravity (modelo activo local + presupuesto manual opcional) ----------------
-    private static AiQuotaInfo FetchAntigravity(Settings settings)
+    // ---------------- Antigravity (modelo activo + consumo real 5h y 7d de Gemini, Claude y GPT) ----------------
+    private static async Task<AiQuotaInfo> FetchAntigravityAsync(Settings settings)
     {
-        string model = ReadAntigravityModel() ?? "Antigravity";
-        if (settings.AiManualLimitTokens > 0)
+        string activeModel = ReadAntigravityModel() ?? "Antigravity";
+        long lim5h = settings.AiLimit5hTokens > 0 ? settings.AiLimit5hTokens : 10_000_000;
+        long lim7d = settings.AiLimit7dTokens > 0 ? settings.AiLimit7dTokens : 60_000_000;
+
+        var (families, resetText) = await Task.Run(() => ScanAntigravityUsage(lim5h, lim7d));
+
+        string activeFamilyName = ClassifyFamily(activeModel);
+        var active = families.FirstOrDefault(f => f.FamilyName == activeFamilyName) ?? families[0];
+        long rem5hTokens = Math.Max(0, active.Limit5hTokens - active.Used5hTokens);
+
+        return new(
+            "Antigravity",
+            active.Remaining5hPercent,
+            rem5hTokens,
+            active.Limit5hTokens,
+            resetText,
+            activeModel,
+            true,
+            false,
+            families);
+    }
+
+    private static (List<AiFamilyQuota> Families, string? ResetText) ScanAntigravityUsage(long lim5h, long lim7d)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var cut5h = now.AddHours(-5);
+        var cut7d = now.AddDays(-7);
+
+        long gem5h = 0, gem7d = 0, claude5h = 0, claude7d = 0, gpt5h = 0, gpt7d = 0;
+        DateTimeOffset? oldest5h = null;
+
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        foreach (string sub in new[] { "antigravity-cli", "antigravity" })
         {
-            long rem = Math.Max(0, settings.AiManualLimitTokens - settings.AiManualUsedTokens);
-            double pct = Math.Clamp(rem * 100.0 / settings.AiManualLimitTokens, 0, 100);
-            return new("Antigravity", pct, rem, settings.AiManualLimitTokens, null, model, true);
+            string brainDir = Path.Combine(home, ".gemini", sub, "brain");
+            if (!Directory.Exists(brainDir)) continue;
+
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(brainDir, "transcript.jsonl", SearchOption.AllDirectories); }
+            catch { continue; }
+
+            foreach (string path in files)
+            {
+                try
+                {
+                    var fi = new FileInfo(path);
+                    if (!fi.Exists || fi.LastWriteTimeUtc < cut7d.UtcDateTime) continue;
+
+                    List<TranscriptTurn> turns = LoadCachedTurns(path, fi.LastWriteTimeUtc, fi.Length, cut7d);
+                    foreach (var t in turns)
+                    {
+                        if (t.When < cut7d) continue;
+
+                        bool in5h = t.When >= cut5h;
+                        if (in5h && (oldest5h == null || t.When < oldest5h.Value))
+                            oldest5h = t.When;
+
+                        switch (t.Family)
+                        {
+                            case "Claude":
+                                claude7d += t.Tokens;
+                                if (in5h) claude5h += t.Tokens;
+                                break;
+                            case "GPT":
+                                gpt7d += t.Tokens;
+                                if (in5h) gpt5h += t.Tokens;
+                                break;
+                            default:
+                                gem7d += t.Tokens;
+                                if (in5h) gem5h += t.Tokens;
+                                break;
+                        }
+                    }
+                }
+                catch { }
+            }
         }
-        // Sin límite manual configurado: inicia llena (100%) mostrando el modelo activo
-        return new("Antigravity", 100.0, null, null, null, model, true);
+
+        var families = new List<AiFamilyQuota>(3)
+        {
+            BuildFamily("Gemini", gem5h, lim5h, gem7d, lim7d),
+            BuildFamily("Claude", claude5h, lim5h, claude7d, lim7d),
+            BuildFamily("GPT", gpt5h, lim5h, gpt7d, lim7d)
+        };
+
+        string? resetText = null;
+        if (oldest5h.HasValue)
+        {
+            long secs = (long)((oldest5h.Value + TimeSpan.FromHours(5)) - now).TotalSeconds;
+            string? r = FormatResetSeconds(secs);
+            if (!string.IsNullOrEmpty(r)) resetText = $"5h · {r}";
+        }
+
+        return (families, resetText);
+    }
+
+    private static AiFamilyQuota BuildFamily(string name, long used5h, long lim5h, long used7d, long lim7d)
+    {
+        double rem5hPct = Math.Clamp(100.0 - (used5h * 100.0 / lim5h), 0, 100);
+        double rem7dPct = Math.Clamp(100.0 - (used7d * 100.0 / lim7d), 0, 100);
+        return new(name, used5h, lim5h, rem5hPct, used7d, lim7d, rem7dPct);
+    }
+
+    private static List<TranscriptTurn> LoadCachedTurns(string path, DateTime lastWriteUtc, long length, DateTimeOffset cut7d)
+    {
+        lock (CacheLock)
+        {
+            if (TranscriptCache.TryGetValue(path, out var cached) &&
+                cached.LastWriteUtc == lastWriteUtc &&
+                cached.Length == length)
+            {
+                return cached.Turns;
+            }
+        }
+
+        var turns = new List<TranscriptTurn>();
+        string currentModel = "gemini";
+
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var sr = new StreamReader(fs);
+        string? line;
+        while ((line = sr.ReadLine()) != null)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            try
+            {
+                bool hasModelSwitch = line.Contains("Model Selection", StringComparison.Ordinal);
+                bool hasOutput = line.Contains("\"output_tokens\"", StringComparison.Ordinal);
+                if (!hasModelSwitch && !hasOutput) continue;
+
+                using var doc = JsonDocument.Parse(line);
+                var root = doc.RootElement;
+
+                if (hasModelSwitch && root.TryGetProperty("content", out var contentEl))
+                {
+                    string? content = contentEl.GetString();
+                    if (!string.IsNullOrEmpty(content))
+                    {
+                        var m = ModelChangeRegex.Match(content);
+                        if (m.Success) currentModel = m.Groups[1].Value.Trim();
+                    }
+                }
+
+                if (!hasOutput) continue;
+
+                if (root.TryGetProperty("model", out var modelEl))
+                {
+                    string? m = modelEl.GetString();
+                    if (!string.IsNullOrEmpty(m)) currentModel = m;
+                }
+
+                if (!root.TryGetProperty("created_at", out var dtEl) ||
+                    !DateTimeOffset.TryParse(dtEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dt))
+                    continue;
+
+                if (dt < cut7d) continue;
+
+                long outTok = root.TryGetProperty("output_tokens", out var oEl) && oEl.TryGetInt64(out long o) ? o : 0;
+                long inTok = root.TryGetProperty("input_tokens", out var iEl) && iEl.TryGetInt64(out long i) ? i : 0;
+                long total = Math.Max(0, inTok) + Math.Max(0, outTok);
+                if (total <= 0) continue;
+
+                turns.Add(new(dt, ClassifyFamily(currentModel), total));
+            }
+            catch { /* ignora líneas malformadas */ }
+        }
+
+        lock (CacheLock)
+        {
+            TranscriptCache[path] = new(lastWriteUtc, length, turns);
+        }
+        return turns;
+    }
+
+    private static string ClassifyFamily(string modelName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName)) return "Gemini";
+        if (modelName.Contains("claude", StringComparison.OrdinalIgnoreCase) ||
+            modelName.Contains("sonnet", StringComparison.OrdinalIgnoreCase) ||
+            modelName.Contains("opus", StringComparison.OrdinalIgnoreCase) ||
+            modelName.Contains("haiku", StringComparison.OrdinalIgnoreCase))
+            return "Claude";
+
+        if (modelName.Contains("gpt", StringComparison.OrdinalIgnoreCase) ||
+            modelName.Contains("openai", StringComparison.OrdinalIgnoreCase) ||
+            modelName.Contains("codex", StringComparison.OrdinalIgnoreCase) ||
+            modelName.Contains("o1", StringComparison.OrdinalIgnoreCase) ||
+            modelName.Contains("o3", StringComparison.OrdinalIgnoreCase) ||
+            modelName.Contains("o4", StringComparison.OrdinalIgnoreCase))
+            return "GPT";
+
+        return "Gemini";
     }
 
     private static string? ReadAntigravityModel()

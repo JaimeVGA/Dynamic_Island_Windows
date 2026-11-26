@@ -55,6 +55,8 @@ public sealed class Settings
     public string AiCustomEndpoint { get; set; } = "";
     public long AiManualLimitTokens { get; set; } = 0;
     public long AiManualUsedTokens { get; set; } = 0;
+    public long AiLimit5hTokens { get; set; } = 10_000_000;
+    public long AiLimit7dTokens { get; set; } = 60_000_000;
 
     public string GetAiApiKey() => Interop.Win32.UnprotectString(EncryptedAiApiKey);
     public void SetAiApiKey(string key) => EncryptedAiApiKey = Interop.Win32.ProtectString(key.Trim());
@@ -75,7 +77,13 @@ public sealed class Settings
 
     public static Settings Load()
     {
-        try { return JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new(); }
+        try
+        {
+            var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new();
+            if (s.AiLimit5hTokens <= 0) s.AiLimit5hTokens = 10_000_000;
+            if (s.AiLimit7dTokens <= 0) s.AiLimit7dTokens = 60_000_000;
+            return s;
+        }
         catch { return new(); }
     }
 

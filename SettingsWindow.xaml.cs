@@ -141,30 +141,9 @@ public partial class SettingsWindow : Window
     {
         ShowAiBox.IsChecked = _settings.ShowAiUsage;
         AiEndpointBox.Text = _settings.AiCustomEndpoint;
-        AiLimitBox.Text = _settings.AiManualLimitTokens > 0 ? _settings.AiManualLimitTokens.ToString() : "";
-        AiUsedBox.Text = _settings.AiManualUsedTokens > 0 ? _settings.AiManualUsedTokens.ToString() : "";
+        LoadLimitBoxes();
         string existingKey = _settings.GetAiApiKey();
         if (!string.IsNullOrEmpty(existingKey)) AiKeyBox.Password = existingKey;
-
-        double initPct = _settings.AiManualLimitTokens > 0
-            ? Math.Clamp((_settings.AiManualLimitTokens - _settings.AiManualUsedTokens) * 100.0 / _settings.AiManualLimitTokens, 0, 100)
-            : 100;
-        AiPercentSlider.Value = initPct;
-        AiSliderLabel.Text = $"{initPct:0}%";
-
-        AiPercentSlider.ValueChanged += (_, _) =>
-        {
-            if (_loading) return;
-            double pct = AiPercentSlider.Value;
-            AiSliderLabel.Text = $"{pct:0}%";
-            long lim = long.TryParse(AiLimitBox.Text.Trim(), out long l) && l > 0 ? l : 100;
-            long used = (long)Math.Round(lim * (100.0 - pct) / 100.0);
-            if (AiLimitBox.Text.Trim() != lim.ToString()) AiLimitBox.Text = lim.ToString();
-            AiUsedBox.Text = used.ToString();
-            _settings.AiManualLimitTokens = lim;
-            _settings.AiManualUsedTokens = used;
-            _settings.Commit();
-        };
 
         ShowAiBox.Click += (_, _) =>
         {
@@ -188,6 +167,7 @@ public partial class SettingsWindow : Window
             {
                 if (_loading) return;
                 _settings.AiProvider = provider;
+                LoadLimitBoxes();
                 UpdateAiUiState();
                 _settings.Commit();
             };
@@ -198,15 +178,28 @@ public partial class SettingsWindow : Window
         {
             _settings.SetAiApiKey(AiKeyBox.Password);
             _settings.AiCustomEndpoint = AiEndpointBox.Text.Trim();
-            _settings.AiManualLimitTokens = long.TryParse(AiLimitBox.Text.Trim(), out long lim) ? Math.Max(0, lim) : 0;
-            _settings.AiManualUsedTokens = long.TryParse(AiUsedBox.Text.Trim(), out long used) ? Math.Max(0, used) : 0;
+            if (_settings.AiProvider == AiProvider.Antigravity)
+            {
+                _settings.AiLimit5hTokens = long.TryParse(AiLimitBox.Text.Trim(), out long l5) && l5 > 0 ? l5 : 10_000_000;
+                _settings.AiLimit7dTokens = long.TryParse(AiUsedBox.Text.Trim(), out long l7) && l7 > 0 ? l7 : 60_000_000;
+            }
+            else
+            {
+                _settings.AiManualLimitTokens = long.TryParse(AiLimitBox.Text.Trim(), out long lim) ? Math.Max(0, lim) : 0;
+                _settings.AiManualUsedTokens = long.TryParse(AiUsedBox.Text.Trim(), out long used) ? Math.Max(0, used) : 0;
+            }
             _settings.Commit();
 
             AiResultText.Text = "Consultando...";
             var svc = new AiUsageService();
             await svc.RefreshAsync(_settings);
             var q = svc.Current;
-            if (q.HasData)
+            if (q.Families is { Count: > 0 })
+            {
+                AiResultText.Text = string.Join(" | ",
+                    q.Families.Select(f => $"{f.FamilyName}: 5h {f.Remaining5hPercent:0}% · Sem {f.Remaining7dPercent:0}%"));
+            }
+            else if (q.HasData)
             {
                 string val = q.RemainingTokens.HasValue && q.LimitTokens is > 0
                     ? $"{AiUsageService.FormatTokens(q.RemainingTokens.Value)} / {AiUsageService.FormatTokens(q.LimitTokens.Value)}"
@@ -222,6 +215,20 @@ public partial class SettingsWindow : Window
         UpdateAiUiState();
     }
 
+    private void LoadLimitBoxes()
+    {
+        if (_settings.AiProvider == AiProvider.Antigravity)
+        {
+            AiLimitBox.Text = _settings.AiLimit5hTokens.ToString();
+            AiUsedBox.Text = _settings.AiLimit7dTokens.ToString();
+        }
+        else
+        {
+            AiLimitBox.Text = _settings.AiManualLimitTokens > 0 ? _settings.AiManualLimitTokens.ToString() : "";
+            AiUsedBox.Text = _settings.AiManualUsedTokens > 0 ? _settings.AiManualUsedTokens.ToString() : "";
+        }
+    }
+
     private void UpdateAiUiState()
     {
         bool enabled = _settings.ShowAiUsage;
@@ -229,11 +236,15 @@ public partial class SettingsWindow : Window
         AiPanel.Opacity = enabled ? 1 : 0.4;
         AiEndpointPanel.Visibility = _settings.AiProvider == AiProvider.Custom ? Visibility.Visible : Visibility.Collapsed;
 
+        bool isAgy = _settings.AiProvider == AiProvider.Antigravity;
+        AiLimit5hLabel.Text = isAgy ? "Límite jornada 5 h (tokens)" : "Límite manual (tokens, opcional)";
+        AiLimit7dLabel.Text = isAgy ? "Límite semanal 7 d (tokens)" : "Tokens usados (manual)";
+
         AiHintText.Text = _settings.AiProvider switch
         {
             AiProvider.Claude => "Lee automáticamente ~/.claude/.credentials.json (Claude Code) o usa tu API Key / ANTHROPIC_API_KEY.",
             AiProvider.Codex => "Lee automáticamente ~/.codex/auth.json o sesiones locales de Codex CLI, o usa OPENAI_API_KEY.",
-            AiProvider.Antigravity => "Detecta el modelo activo en ~/.gemini/antigravity-cli. Usa el límite manual para llevar tu presupuesto de tokens.",
+            AiProvider.Antigravity => "Mide el consumo real (5h y semanal) de Gemini, Claude y GPT desde las sesiones locales de Antigravity.",
             AiProvider.Custom => "Consulta un endpoint JSON propio (remaining_tokens / limit_tokens / remaining_percent) o usa el límite manual.",
             _ => ""
         };

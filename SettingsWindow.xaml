@@ -125,27 +125,18 @@
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0">
-                        <TextBlock Text="Límite manual (tokens, opcional)" Foreground="#A1A1AA" FontSize="12" Margin="0,0,0,4"/>
+                        <TextBlock x:Name="AiLimit5hLabel" Text="Límite jornada 5 h (tokens)" Foreground="#A1A1AA" FontSize="12" Margin="0,0,0,4"/>
                         <TextBox x:Name="AiLimitBox" Background="#27272A" Foreground="#FAFAFA" BorderBrush="#3F3F46"
                                  BorderThickness="1" Padding="8,6"/>
                     </StackPanel>
                     <StackPanel Grid.Column="2">
-                        <TextBlock Text="Tokens usados (manual)" Foreground="#A1A1AA" FontSize="12" Margin="0,0,0,4"/>
+                        <TextBlock x:Name="AiLimit7dLabel" Text="Límite semanal 7 d (tokens)" Foreground="#A1A1AA" FontSize="12" Margin="0,0,0,4"/>
                         <TextBox x:Name="AiUsedBox" Background="#27272A" Foreground="#FAFAFA" BorderBrush="#3F3F46"
                                  BorderThickness="1" Padding="8,6"/>
                     </StackPanel>
                 </Grid>
 
-                <StackPanel Margin="0,0,0,10">
-                    <Grid Margin="0,0,0,4">
-                        <TextBlock Text="Nivel manual rápido (%)" Foreground="#A1A1AA" FontSize="12"/>
-                        <TextBlock x:Name="AiSliderLabel" Text="100%" Foreground="#FAFAFA" FontSize="12"
-                                   FontWeight="SemiBold" HorizontalAlignment="Right"/>
-                    </Grid>
-                    <Slider x:Name="AiPercentSlider" Minimum="0" Maximum="100" Value="100" TickFrequency="5" IsSnapToTickEnabled="True"/>
-                </StackPanel>
-
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,2,0,0">
                     <Button x:Name="AiSaveTestBtn" Content="Guardar y actualizar" Background="#2563EB" Foreground="#FFFFFF"
                             BorderThickness="0" Padding="14,7" Cursor="Hand" FontWeight="SemiBold"/>
                     <TextBlock x:Name="AiResultText" Foreground="#A1A1AA" FontSize="12" Margin="12,0,0,0" VerticalAlignment="Center"
