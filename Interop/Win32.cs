@@ -5,7 +5,9 @@ namespace DynamicIsland.Interop;
 internal static class Win32
 {
     public const int GWL_EXSTYLE = -20;
+    public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_TOOLWINDOW = 0x00000080;
+    public const int WS_EX_LAYERED = 0x00080000;
     public const int WS_EX_NOACTIVATE = 0x08000000;
 
     public const int WM_MOUSEACTIVATE = 0x0021;
@@ -38,9 +40,12 @@ internal static class Win32
         => SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
-    // ---- Detección de ventana maximizada / pantalla completa / acoplada (snap) ----
-    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    // ---- Detección de ventana maximizada / pantalla completa / acoplada (snap) en monitor principal ----
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowEx(IntPtr hWndParent, IntPtr hWndChildAfter, string? lpszClass, string? lpszWindow);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    [DllImport("user32.dll")] private static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint crKey, out byte bAlpha, out uint dwFlags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
@@ -59,87 +64,117 @@ internal static class Win32
     private struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
 
     private const uint MONITOR_DEFAULTTONEAREST = 2, MONITOR_DEFAULTTOPRIMARY = 1;
-    private const uint GA_ROOT = 2;
+    private const uint GW_OWNER = 4;
+    private const uint LWA_ALPHA = 0x02;
     private const int DWMWA_CLOAKED = 14;
     private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
 
     /// <summary>
-    /// true: la ventana en primer plano está maximizada, a pantalla completa o acoplada (snap/pantalla dividida) en el monitor principal.
-    /// false: no lo está. null: ventana de shell (barra de tareas, etc.) o propia; conservar el estado anterior.
+    /// true si existe alguna ventana visible (por delante del escritorio) maximizada, a pantalla completa
+    /// o acoplada (snap/pantalla dividida) en el monitor principal, sin importar qué monitor tenga el foco.
     /// </summary>
-    public static bool? ForegroundIsMaximizedOnPrimary(uint ownPid)
+    public static bool HasMaximizedWindowOnPrimary(uint ownPid)
     {
-        var hwnd = GetForegroundWindow();
-        if (hwnd == IntPtr.Zero) return null;
-        GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == ownPid) return null;
-
-        var cls = new System.Text.StringBuilder(64);
-        GetClassName(hwnd, cls, cls.Capacity);
-        string clsName = cls.ToString();
-
-        // En el escritorio no hay ventanas maximizadas ni acopladas activas
-        if (clsName == "Progman" || clsName == "WorkerW")
-            return false;
-
-        // Elementos del sistema donde conservamos el estado previo mientras el usuario interactúa con ellos
-        switch (clsName)
-        {
-            case "Shell_TrayWnd": case "Shell_SecondaryTrayWnd":
-            case "NotifyIconOverflowWindow": case "TopLevelWindowForOverflowXamlIsland":
-            case "XamlExplorerHostIslandWindow": case "Windows.UI.Core.CoreWindow":
-                return null;
-        }
-
-        // Obtener la ventana raíz por si el foco está en un control o diálogo hijo
-        IntPtr root = GetAncestor(hwnd, GA_ROOT);
-        if (root != IntPtr.Zero) hwnd = root;
-
-        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
-        if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return false;
-
         var primary = MonitorFromPoint(new POINT(), MONITOR_DEFAULTTOPRIMARY);
-        if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != primary) return false;
-
-        if (IsZoomed(hwnd)) return true;
-
         var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
         if (!GetMonitorInfo(primary, ref mi)) return false;
 
-        RECT r;
-        if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out r, Marshal.SizeOf<RECT>()) != 0 || r.Right <= r.Left || r.Bottom <= r.Top)
-        {
-            if (!GetWindowRect(hwnd, out r)) return false;
-        }
-
-        // 1. Pantalla completa sin borde (juegos, vídeos a pantalla completa)
-        if (r.Left <= mi.rcMonitor.Left + 5 && r.Top <= mi.rcMonitor.Top + 5 &&
-            r.Right >= mi.rcMonitor.Right - 5 && r.Bottom >= mi.rcMonitor.Bottom - 5)
-        {
-            return true;
-        }
-
-        // 2. Ventana acoplada / Snap / Pantalla dividida (ej. 2 pestañas/ventanas lado a lado)
-        // En Windows 11, las ventanas acopladas tocan el borde superior del área de trabajo
-        // y tienen una altura y anchura sustanciales que invaden el área superior de la pantalla.
         int workTop = mi.rcWork.Top;
-        int workBottom = mi.rcWork.Bottom;
-        int workHeight = workBottom - workTop;
+        int workHeight = mi.rcWork.Bottom - workTop;
         int workWidth = mi.rcWork.Right - mi.rcWork.Left;
 
-        int winWidth = r.Right - r.Left;
-        int winHeight = r.Bottom - r.Top;
+        bool found = false;
+        var cls = new System.Text.StringBuilder(64);
 
-        bool touchesTop = r.Top <= workTop + 15 && Math.Abs(r.Top - workTop) <= 25;
-        bool substantialHeight = winHeight >= workHeight * 0.40;
-        bool substantialWidth = winWidth >= workWidth * 0.25;
-
-        if (touchesTop && substantialHeight && substantialWidth)
+        EnumWindows((hwnd, lParam) =>
         {
-            return true;
-        }
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == ownPid) return true;
 
-        return false;
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
+
+            cls.Clear();
+            GetClassName(hwnd, cls, cls.Capacity);
+            string clsName = cls.ToString();
+
+            // Si llegamos al escritorio en el orden Z, las ventanas detrás no están visibles al usuario
+            if (clsName == "Progman" ||
+                (clsName == "WorkerW" && FindWindowEx(hwnd, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero))
+            {
+                return false;
+            }
+
+            switch (clsName)
+            {
+                case "WorkerW":
+                case "Shell_TrayWnd":
+                case "Shell_SecondaryTrayWnd":
+                case "NotifyIconOverflowWindow":
+                case "TopLevelWindowForOverflowXamlIsland":
+                case "XamlExplorerHostIslandWindow":
+                case "Windows.UI.Core.CoreWindow":
+                case "EdgeUiInputTopWndClass":
+                case "CEF-OSC-WIDGET":
+                    return true;
+            }
+
+            if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+                return true;
+
+            int exStyle = GetExStyle(hwnd);
+            if ((exStyle & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) != 0)
+                return true;
+
+            if ((exStyle & WS_EX_LAYERED) != 0 &&
+                GetLayeredWindowAttributes(hwnd, out uint _, out byte alpha, out uint lwaFlags) &&
+                (lwaFlags & LWA_ALPHA) != 0 && alpha == 0)
+                return true;
+
+            if (GetWindow(hwnd, GW_OWNER) != IntPtr.Zero && !IsZoomed(hwnd))
+                return true;
+
+            if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != primary)
+                return true;
+
+            if (IsZoomed(hwnd))
+            {
+                found = true;
+                return false;
+            }
+
+            RECT r;
+            if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out r, Marshal.SizeOf<RECT>()) != 0 ||
+                r.Right <= r.Left || r.Bottom <= r.Top)
+            {
+                if (!GetWindowRect(hwnd, out r)) return true;
+            }
+
+            // 1. Pantalla completa sin borde (juegos, vídeos a pantalla completa)
+            if (r.Left <= mi.rcMonitor.Left + 5 && r.Top <= mi.rcMonitor.Top + 5 &&
+                r.Right >= mi.rcMonitor.Right - 5 && r.Bottom >= mi.rcMonitor.Bottom - 5)
+            {
+                found = true;
+                return false;
+            }
+
+            // 2. Ventana acoplada / Snap / Pantalla dividida (ej. 2 pestañas/ventanas lado a lado)
+            int winWidth = r.Right - r.Left;
+            int winHeight = r.Bottom - r.Top;
+
+            bool touchesTop = r.Top <= workTop + 15 && Math.Abs(r.Top - workTop) <= 25;
+            bool substantialHeight = winHeight >= workHeight * 0.40;
+            bool substantialWidth = winWidth >= workWidth * 0.25;
+
+            if (touchesTop && substantialHeight && substantialWidth)
+            {
+                found = true;
+                return false;
+            }
+
+            return true;
+        }, IntPtr.Zero);
+
+        return found;
     }
 
     // ---- Cifrado local DPAPI (sin paquetes NuGet externos) ----

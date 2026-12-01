@@ -169,8 +169,8 @@ public partial class MainWindow : Window
     private void PollForeground()
     {
         if (!_settings.AutoSwitch) { if (_hasMaximized) { _hasMaximized = false; ApplyMode(); } return; }
-        bool? result = Win32.ForegroundIsMaximizedOnPrimary((uint)Environment.ProcessId);
-        if (result is bool maximized && maximized != _hasMaximized)
+        bool maximized = Win32.HasMaximizedWindowOnPrimary((uint)Environment.ProcessId);
+        if (maximized != _hasMaximized)
         {
             _hasMaximized = maximized;
             ApplyMode();

@@ -147,8 +147,7 @@ dotnet publish -c Release -r win-x64 --self-contained -o publish
 - **Sin parpadeo al animar:** la ventana mantiene un tamaño fijo transparente; solo se animan las dimensiones y radios del borde interno (`Pill`).
 - **Limitaciones conocidas:**
   - No se superpone sobre juegos en modo pantalla completa exclusiva.
-  - Se posiciona únicamente en el monitor principal.
-  - La detección de ventanas maximizadas o en pantalla dividida evalúa la ventana en primer plano.
+  - Se posiciona únicamente en el monitor principal (donde detecta ventanas maximizadas o acopladas incluso si trabajas en otros monitores).
 
 ---
 
